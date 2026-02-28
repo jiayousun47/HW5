@@ -7,6 +7,76 @@
 
 const COL_NOTE = 'Use the exact column name as it appears in the [CSV columns: ...] header at the top of the message — copy it character-for-character, preserving spaces and capitalisation.';
 
+// JSON tool declarations for YouTube channel data
+export const JSON_TOOL_DECLARATIONS = [
+  {
+    name: 'compute_stats_json',
+    description:
+      'Compute mean, median, std, min, max for any numeric field in the YouTube channel JSON data. ' +
+      'Use for fields like view_count, like_count, comment_count, duration_seconds.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        field: {
+          type: 'STRING',
+          description: 'The numeric field name to compute statistics for. Common fields: view_count, like_count, comment_count, duration_seconds.',
+        },
+      },
+      required: ['field'],
+    },
+  },
+  {
+    name: 'plot_metric_vs_time',
+    description:
+      'Plot any numeric field (views, likes, comments, duration, etc.) vs time for the channel videos. ' +
+      'Returns data for a time-series chart showing how the metric changes over video release dates.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        metric: {
+          type: 'STRING',
+          description: 'The numeric field to plot. Common fields: view_count, like_count, comment_count, duration_seconds.',
+        },
+      },
+      required: ['metric'],
+    },
+  },
+  {
+    name: 'play_video',
+    description:
+      'Play a YouTube video from the loaded channel data. Returns video info (title, thumbnail, URL) for display. ' +
+      'User can specify video by: title search (e.g. "play the asbestos video"), ' +
+      'ordinal (e.g. "play the first video", "play video 3"), ' +
+      'or criteria (e.g. "play the most viewed video", "play the longest video").',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        query: {
+          type: 'STRING',
+          description: 'Search query to find the video. Can be a title keyword, ordinal like "first" or "3", or criteria like "most viewed" or "longest".',
+        },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'generateImage',
+    description:
+      'Generate an image based on a text prompt. If the user has attached an anchor/reference image, ' +
+      'the generation will be influenced by that image. Returns a generated image to display in the chat.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        prompt: {
+          type: 'STRING',
+          description: 'The text description of the image to generate. Be specific about style, content, colors, etc.',
+        },
+      },
+      required: ['prompt'],
+    },
+  },
+];
+
 export const CSV_TOOL_DECLARATIONS = [
   {
     name: 'compute_column_stats',
@@ -344,6 +414,149 @@ export const executeTool = (toolName, args, rows) => {
         direction: asc ? 'ascending (lowest first)' : 'descending (highest first)',
         count: topRows.length,
         tweets: topRows,
+      };
+    }
+
+    default:
+      return { error: `Unknown tool: ${toolName}` };
+  }
+};
+
+// ── JSON tool executor for YouTube channel data ─────────────────────────────────
+
+export const executeJsonTool = (toolName, args, videos) => {
+  console.group(`[JSON Tool] ${toolName}`);
+  console.log('args:', args);
+  console.log('videos loaded:', videos?.length || 0);
+  console.groupEnd();
+
+  switch (toolName) {
+    case 'compute_stats_json': {
+      const field = args.field;
+      const vals = videos
+        .map(v => parseFloat(v[field]))
+        .filter(v => !isNaN(v));
+      
+      if (!vals.length) {
+        return { error: `No numeric values found for field "${field}"` };
+      }
+      
+      const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+      const sorted = [...vals].sort((a, b) => a - b);
+      const med = sorted.length % 2 === 0
+        ? (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2
+        : sorted[Math.floor(sorted.length / 2)];
+      const variance = vals.reduce((a, b) => a + (b - mean) ** 2, 0) / vals.length;
+      
+      return {
+        field,
+        count: vals.length,
+        mean: +mean.toFixed(2),
+        median: +med.toFixed(2),
+        std: +Math.sqrt(variance).toFixed(2),
+        min: Math.min(...vals),
+        max: Math.max(...vals),
+      };
+    }
+
+    case 'plot_metric_vs_time': {
+      const metric = args.metric;
+      const data = videos
+        .filter(v => v.published_at && v[metric] !== undefined)
+        .map(v => ({
+          date: v.published_at,
+          value: parseFloat(v[metric]) || 0,
+          title: v.title,
+        }))
+        .sort((a, b) => new Date(a.date) - new Date(b.date));
+      
+      if (!data.length) {
+        return { error: `No data found for metric "${metric}"` };
+      }
+      
+      return {
+        _chartType: 'metric_time',
+        metric,
+        data,
+        count: data.length,
+      };
+    }
+
+    case 'play_video': {
+      const query = (args.query || '').toLowerCase();
+      let video = null;
+      
+      // Check for ordinals
+      const ordinalMatch = query.match(/(?:^|\s)(first|second|third|fourth|fifth|\d+)(?:\s|$)/);
+      if (ordinalMatch) {
+        const ordinal = ordinalMatch[1];
+        let index = 0;
+        if (ordinal === 'first') index = 0;
+        else if (ordinal === 'second') index = 1;
+        else if (ordinal === 'third') index = 2;
+        else if (ordinal === 'fourth') index = 3;
+        else if (ordinal === 'fifth') index = 4;
+        else index = parseInt(ordinal) - 1;
+        
+        if (index >= 0 && index < videos.length) {
+          video = videos[index];
+        }
+      }
+      
+      // Check for criteria
+      if (!video) {
+        if (query.includes('most viewed') || query.includes('most popular')) {
+          video = [...videos].sort((a, b) => (b.view_count || 0) - (a.view_count || 0))[0];
+        } else if (query.includes('least viewed')) {
+          video = [...videos].sort((a, b) => (a.view_count || 0) - (b.view_count || 0))[0];
+        } else if (query.includes('most liked')) {
+          video = [...videos].sort((a, b) => (b.like_count || 0) - (a.like_count || 0))[0];
+        } else if (query.includes('longest')) {
+          video = [...videos].sort((a, b) => (b.duration_seconds || 0) - (a.duration_seconds || 0))[0];
+        } else if (query.includes('shortest')) {
+          video = [...videos].sort((a, b) => (a.duration_seconds || 0) - (b.duration_seconds || 0))[0];
+        } else if (query.includes('newest') || query.includes('latest') || query.includes('recent')) {
+          video = [...videos].sort((a, b) => new Date(b.published_at) - new Date(a.published_at))[0];
+        } else if (query.includes('oldest')) {
+          video = [...videos].sort((a, b) => new Date(a.published_at) - new Date(b.published_at))[0];
+        }
+      }
+      
+      // Search by title
+      if (!video) {
+        const searchTerms = query.replace(/play|open|show|video|the/gi, '').trim();
+        if (searchTerms) {
+          video = videos.find(v => 
+            v.title.toLowerCase().includes(searchTerms)
+          );
+        }
+      }
+      
+      // Default to first video
+      if (!video && videos.length > 0) {
+        video = videos[0];
+      }
+      
+      if (!video) {
+        return { error: 'No video found matching your request' };
+      }
+      
+      return {
+        _videoCard: true,
+        video_id: video.video_id,
+        title: video.title,
+        thumbnail: video.thumbnail,
+        video_url: video.video_url,
+        view_count: video.view_count,
+        like_count: video.like_count,
+        published_at: video.published_at,
+      };
+    }
+
+    case 'generateImage': {
+      return {
+        _generateImage: true,
+        prompt: args.prompt,
       };
     }
 

@@ -1,9 +1,10 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
-import { CSV_TOOL_DECLARATIONS } from './csvTools';
+import { CSV_TOOL_DECLARATIONS, JSON_TOOL_DECLARATIONS } from './csvTools';
 
 const genAI = new GoogleGenerativeAI(process.env.REACT_APP_GEMINI_API_KEY || '');
 
-const MODEL = 'gemini-2.0-flash';
+const MODEL = 'gemini-2.5-pro';
+const IMAGE_MODEL = 'gemini-2.0-flash-exp';
 
 const SEARCH_TOOL = { googleSearch: {} };
 const CODE_EXEC_TOOL = { codeExecution: {} };
@@ -191,4 +192,153 @@ export const chatWithCsvTools = async (history, newMessage, csvHeaders, executeF
   }
 
   return { text: response.text(), charts, toolCalls };
+};
+
+// ── Generate image using Gemini ─────────────────────────────────────────────────
+
+const generateImageFromPrompt = async (prompt, anchorImages = []) => {
+  try {
+    const model = genAI.getGenerativeModel({
+      model: 'gemini-2.0-flash-exp-image-generation',
+      generationConfig: {
+        responseModalities: ['Text', 'Image'],
+      },
+    });
+
+    const parts = [{ text: `Generate an image: ${prompt}` }];
+    
+    if (anchorImages.length > 0) {
+      anchorImages.forEach(img => {
+        parts.push({
+          inlineData: {
+            mimeType: img.mimeType || 'image/png',
+            data: img.data,
+          },
+        });
+      });
+      parts[0].text = `Using the attached image(s) as reference/inspiration, generate an image: ${prompt}`;
+    }
+
+    const result = await model.generateContent(parts);
+    const response = await result.response;
+    const responseParts = response.candidates?.[0]?.content?.parts || [];
+    
+    for (const part of responseParts) {
+      if (part.inlineData) {
+        return {
+          data: part.inlineData.data,
+          mimeType: part.inlineData.mimeType,
+          prompt,
+        };
+      }
+    }
+    
+    return null;
+  } catch (err) {
+    console.error('Image generation failed:', err);
+    return { error: 'Image generation is currently unavailable. ' + err.message };
+  }
+};
+
+// ── Function-calling chat for JSON tools (YouTube data) ─────────────────────────
+
+export const chatWithJsonTools = async (history, newMessage, imageParts = [], executeFn) => {
+  try {
+    const systemInstruction = await loadSystemPrompt();
+    const model = genAI.getGenerativeModel({
+      model: MODEL,
+      tools: [{ functionDeclarations: JSON_TOOL_DECLARATIONS }],
+    });
+
+    const baseHistory = history.map((m) => ({
+      role: m.role === 'user' ? 'user' : 'model',
+      parts: [{ text: m.content || '' }],
+    }));
+
+    const chatHistory = systemInstruction
+      ? [
+          {
+            role: 'user',
+            parts: [{ text: `Follow these instructions in every response:\n\n${systemInstruction}` }],
+          },
+          { role: 'model', parts: [{ text: "Got it! I'll follow those instructions." }] },
+          ...baseHistory,
+        ]
+      : baseHistory;
+
+    const chat = model.startChat({ history: chatHistory });
+
+    const msgParts = [
+      { text: newMessage },
+      ...imageParts.map((img) => ({
+        inlineData: { mimeType: img.mimeType || 'image/png', data: img.data },
+      })),
+    ].filter((p) => p.text !== undefined || p.inlineData !== undefined);
+
+    console.log('[chatWithJsonTools] Sending message...');
+    let response = (await chat.sendMessage(msgParts)).response;
+    console.log('[chatWithJsonTools] Got response, checking for function calls...');
+
+    const charts = [];
+    const toolCalls = [];
+    const videos = [];
+    const images = [];
+
+    for (let round = 0; round < 5; round++) {
+      const parts = response.candidates?.[0]?.content?.parts || [];
+      console.log('[chatWithJsonTools] Response parts:', parts.map(p => Object.keys(p)));
+      const funcCall = parts.find((p) => p.functionCall);
+      if (!funcCall) {
+        console.log('[chatWithJsonTools] No function call found, breaking loop');
+        break;
+      }
+
+      const { name, args } = funcCall.functionCall;
+      console.log('[JSON Tool] Calling:', name, 'with args:', args);
+      
+      let toolResult;
+      try {
+        toolResult = executeFn(name, args);
+        console.log('[JSON Tool result]', toolResult);
+      } catch (execErr) {
+        console.error('[JSON Tool] Execution error:', execErr);
+        toolResult = { error: execErr.message };
+      }
+
+      toolCalls.push({ name, args, result: toolResult });
+
+      if (toolResult?._chartType) {
+        charts.push(toolResult);
+      }
+
+      if (toolResult?._videoCard) {
+        videos.push(toolResult);
+      }
+
+      if (toolResult?._generateImage) {
+        console.log('[JSON Tool] Generating image with prompt:', toolResult.prompt);
+        const generated = await generateImageFromPrompt(toolResult.prompt, imageParts);
+        console.log('[JSON Tool] Image generation result:', generated ? 'success' : 'failed', generated?.error);
+        if (generated && generated.data && !generated.error) {
+          images.push(generated);
+          toolResult.generated = true;
+          toolResult.success = true;
+        } else {
+          toolResult.generated = false;
+          toolResult.error = generated?.error || 'Image generation failed';
+        }
+      }
+
+      response = (
+        await chat.sendMessage([
+          { functionResponse: { name, response: { result: toolResult } } },
+        ])
+      ).response;
+    }
+
+    return { text: response.text(), charts, toolCalls, videos, images };
+  } catch (err) {
+    console.error('[chatWithJsonTools] Error:', err);
+    throw err;
+  }
 };
