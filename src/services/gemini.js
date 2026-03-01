@@ -3,7 +3,7 @@ import { CSV_TOOL_DECLARATIONS, JSON_TOOL_DECLARATIONS } from './csvTools';
 
 const genAI = new GoogleGenerativeAI(process.env.REACT_APP_GEMINI_API_KEY || '');
 
-const MODEL = 'gemini-2.5-pro';
+const MODEL = 'gemini-2.5-flash';
 const IMAGE_MODEL = 'gemini-2.0-flash-exp';
 
 const SEARCH_TOOL = { googleSearch: {} };
@@ -233,10 +233,13 @@ const generateImageFromPrompt = async (prompt, anchorImages = []) => {
       }
     }
     
-    return null;
+    return { error: 'No image was generated. The model may not support this type of image.' };
   } catch (err) {
     console.error('Image generation failed:', err);
-    return { error: 'Image generation is currently unavailable. ' + err.message };
+    if (err.message?.includes('429') || err.message?.includes('quota')) {
+      return { error: 'Image generation quota exceeded. Please try again tomorrow or enable billing on your Google Cloud account.' };
+    }
+    return { error: 'Image generation failed: ' + err.message };
   }
 };
 
